@@ -1,7 +1,5 @@
 # CSOPESY MO2
 
-Working checkpoint of the C++ OS emulator, saved November 30, 2026.
-This is an unfinished group project, not the final submission.
 
 ## Open and run
 
