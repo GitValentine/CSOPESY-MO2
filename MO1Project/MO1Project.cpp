@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <unordered_map>
 #include <cstdlib>
+#include <cctype>
+#include <random>
 
 using namespace std;
 
@@ -72,6 +74,62 @@ bool validMemory(unsigned long long bytes)
 
 }
 
+string trimWhitespace(const string& str)
+{
+    size_t start = 0;
+    while (start < str.size() && isspace(static_cast<unsigned char>(str[start])))
+    {
+        start++;
+    }
+    size_t end = str.size();
+    while (end > start && isspace(static_cast<unsigned char>(str[end - 1])))
+    {
+        end--;
+    }
+    return str.substr(start, end - start);
+}
+
+mt19937_64& globalRng()
+{
+    static mt19937_64 rng(random_device{}());
+    return rng;
+}
+
+unsigned long long randomInRange(unsigned long long low, unsigned long long high)
+{
+    if (low >= high)
+    {
+        return low;
+    }
+    uniform_int_distribution<unsigned long long> dist(low, high);
+    return dist(globalRng());
+}
+
+unsigned long long randomPowerOfTwoMemory(unsigned long long minMem, unsigned long long maxMem)
+{
+    unsigned int minExp = 0;
+    unsigned int maxExp = 0;
+    while ((1ULL << minExp) < minMem)
+    {
+        minExp++;
+    }
+    while ((1ULL << maxExp) < maxMem)
+    {
+        maxExp++;
+    }
+    if (minExp >= maxExp)
+    {
+        return minMem;
+    }
+    uniform_int_distribution<unsigned int> dist(minExp, maxExp);
+    return 1ULL << dist(globalRng());
+}
+
+bool variablenameValidity(const string& name);
+bool addressHexParsing(const string& input, unsigned long long& address);
+bool isIntegerLiteral(const string& token);
+bool isValidOperandSyntax(const string& token);
+
 // ====================================
 // Instructions and data (Kyan)
 // ====================================
@@ -123,7 +181,7 @@ struct Process
     bool memoryViolated = false;
     unsigned long long invalidAddress = 0;
     string memoryErrorTime;
-
+    unsigned int sleepTicksRemaining = 0;
 
 };
 
@@ -173,6 +231,294 @@ vector<instructions> genInstructions(unsigned long long count, unsigned long lon
     return program;
 }
 
+vector<string> splitInstructionArgs(const string& rawArgs)
+{
+    vector<string> tokens;
+    string current;
+    bool inQuotes = false;
+
+    for (size_t i = 0; i < rawArgs.size(); i++)
+    {
+        char c = rawArgs[i];
+        if (c == '"' && (i == 0 || rawArgs[i - 1] != '\\'))
+        {
+            inQuotes = !inQuotes;
+            current += c;
+        }
+        else if (!inQuotes && (isspace(static_cast<unsigned char>(c)) || c == ','))
+        {
+            if (!current.empty())
+            {
+                tokens.push_back(current);
+                current.clear();
+            }
+        }
+        else
+        {
+            current += c;
+        }
+    }
+    if (!current.empty())
+    {
+        tokens.push_back(current);
+    }
+    return tokens;
+}
+
+bool parsePrintExpression(const string& exprRaw, vector<string>& outTokens)
+{
+    string expr = trimWhitespace(exprRaw);
+    if (expr.empty())
+    {
+        return true;
+    }
+
+    vector<string> segments;
+    string current;
+    bool inQuotes = false;
+
+    for (size_t i = 0; i < expr.size(); i++)
+    {
+        char c = expr[i];
+        if (c == '"' && (i == 0 || expr[i - 1] != '\\'))
+        {
+            inQuotes = !inQuotes;
+            current += c;
+        }
+        else if (!inQuotes && c == '+')
+        {
+            segments.push_back(trimWhitespace(current));
+            current.clear();
+        }
+        else
+        {
+            current += c;
+        }
+    }
+    if (inQuotes)
+    {
+        return false;
+    }
+    segments.push_back(trimWhitespace(current));
+
+    for (const string& seg : segments)
+    {
+        if (seg.empty())
+        {
+            return false;
+        }
+        if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"')
+        {
+            string literal;
+            for (size_t i = 1; i + 1 < seg.size(); i++)
+            {
+                if (seg[i] == '\\' && i + 1 < seg.size() - 1 && seg[i + 1] == '"')
+                {
+                    literal += '"';
+                    i++;
+                }
+                else
+                {
+                    literal += seg[i];
+                }
+            }
+            outTokens.push_back("S:" + literal);
+        }
+        else if (variablenameValidity(seg))
+        {
+            outTokens.push_back("V:" + seg);
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parseSingleInstruction(const string& rawLine, instructions& outInst)
+{
+    string line = trimWhitespace(rawLine);
+    if (line.empty())
+    {
+        return false;
+    }
+
+    size_t opEnd = 0;
+    while (opEnd < line.size() && !isspace(static_cast<unsigned char>(line[opEnd])) && line[opEnd] != '(')
+    {
+        opEnd++;
+    }
+
+    string opcode = line.substr(0, opEnd);
+    for (char& c : opcode)
+    {
+        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    }
+
+    string rest = trimWhitespace(line.substr(opEnd));
+
+    if (opcode == "PRINT")
+    {
+        outInst.type = instructionsType::PRINT;
+        outInst.args.clear();
+        if (rest.empty())
+        {
+            return true;
+        }
+        if (rest.front() == '(')
+        {
+            if (rest.back() != ')' || rest.size() < 2)
+            {
+                return false;
+            }
+            return parsePrintExpression(rest.substr(1, rest.size() - 2), outInst.args);
+        }
+        return parsePrintExpression(rest, outInst.args);
+    }
+
+    if (!rest.empty() && rest.front() == '(')
+    {
+        if (rest.back() != ')' || rest.size() < 2)
+        {
+            return false;
+        }
+        rest = trimWhitespace(rest.substr(1, rest.size() - 2));
+    }
+
+    vector<string> args = splitInstructionArgs(rest);
+
+    if (opcode == "DECLARE")
+    {
+        if (args.size() != 2 || !variablenameValidity(args[0]) || !isValidOperandSyntax(args[1]))
+        {
+            return false;
+        }
+        outInst.type = instructionsType::DECLARE;
+        outInst.args = args;
+        return true;
+    }
+    if (opcode == "ADD" || opcode == "SUBTRACT")
+    {
+        if (args.size() != 3 || !variablenameValidity(args[0]) || !isValidOperandSyntax(args[1]) || !isValidOperandSyntax(args[2]))
+        {
+            return false;
+        }
+        outInst.type = (opcode == "ADD") ? instructionsType::ADD : instructionsType::SUBTRACT;
+        outInst.args = args;
+        return true;
+    }
+    if (opcode == "READ")
+    {
+        unsigned long long addr = 0;
+        if (args.size() != 2 || !variablenameValidity(args[0]) || !addressHexParsing(args[1], addr))
+        {
+            return false;
+        }
+        outInst.type = instructionsType::READ;
+        outInst.args = args;
+        return true;
+    }
+    if (opcode == "WRITE")
+    {
+        unsigned long long addr = 0;
+        if (args.size() != 2 || !addressHexParsing(args[0], addr) || !isValidOperandSyntax(args[1]))
+        {
+            return false;
+        }
+        outInst.type = instructionsType::WRITE;
+        outInst.args = args;
+        return true;
+    }
+    if (opcode == "SLEEP")
+    {
+        if (args.size() != 1 || !isIntegerLiteral(args[0]))
+        {
+            return false;
+        }
+        long long ticks = stoll(args[0]);
+        if (ticks < 0 || ticks > 255)
+        {
+            return false;
+        }
+        outInst.type = instructionsType::SLEEP;
+        outInst.args = args;
+        return true;
+    }
+
+    return false;
+}
+
+bool parseCustomInstructionsBlock(const string& rawBlock, vector<instructions>& outProgram)
+{
+    outProgram.clear();
+
+    string unescaped;
+    unescaped.reserve(rawBlock.size());
+    for (size_t i = 0; i < rawBlock.size(); i++)
+    {
+        if (rawBlock[i] == '\\' && i + 1 < rawBlock.size() && rawBlock[i + 1] == '"')
+        {
+            unescaped += '"';
+            i++;
+        }
+        else
+        {
+            unescaped += rawBlock[i];
+        }
+    }
+
+    vector<string> statements;
+    string current;
+    bool inQuotes = false;
+
+    for (size_t i = 0; i < unescaped.size(); i++)
+    {
+        char c = unescaped[i];
+        if (c == '"' && (i == 0 || unescaped[i - 1] != '\\'))
+        {
+            inQuotes = !inQuotes;
+            current += c;
+        }
+        else if (!inQuotes && c == ';')
+        {
+            statements.push_back(trimWhitespace(current));
+            current.clear();
+        }
+        else
+        {
+            current += c;
+        }
+    }
+    if (inQuotes)
+    {
+        return false;
+    }
+
+    string trailing = trimWhitespace(current);
+    if (!trailing.empty())
+    {
+        statements.push_back(trailing);
+    }
+
+    if (statements.empty() || statements.size() > 50)
+    {
+        return false;
+    }
+
+    for (const string& stmt : statements)
+    {
+        instructions parsed;
+        if (!parseSingleInstruction(stmt, parsed))
+        {
+            return false;
+        }
+        outProgram.push_back(parsed);
+    }
+
+    return outProgram.size() >= 1 && outProgram.size() <= 50;
+}
+
 // ====================================
 // Process creation (Kyan)
 // ====================================
@@ -184,6 +530,30 @@ Process createProcess(int pid, const string& name, unsigned long long noOfInstru
     newProcess.pState = "READY";
     newProcess.totalInstructions = noOfInstructions;
     newProcess.currInstruction = 0;
+    return newProcess;
+}
+
+Process genAutoProcess(int pid, const Config& config, const vector<Process>& existingProcesses)
+{
+    ostringstream nameBuilder;
+    nameBuilder << "process" << setw(2) << setfill('0') << pid;
+    string candidateName = nameBuilder.str();
+
+    bool exists = any_of(existingProcesses.begin(), existingProcesses.end(),
+        [&candidateName](const Process& p) { return p.pName == candidateName; });
+    if (exists)
+    {
+        candidateName += "_" + to_string(pid);
+    }
+
+    unsigned long long insCount = randomInRange(config.minIns, config.maxIns);
+    unsigned long long memSize = randomPowerOfTwoMemory(config.minMemory, config.maxMemory);
+
+    Process newProcess = createProcess(pid, candidateName, insCount);
+    newProcess.memorySize = memSize;
+    unsigned long long pageCount = (memSize + config.memoryPerFrame - 1) / config.memoryPerFrame;
+    newProcess.pageTable.resize(static_cast<size_t>(pageCount));
+    newProcess.instructions = genInstructions(newProcess.totalInstructions, newProcess.memorySize);
     return newProcess;
 }
 
@@ -277,7 +647,8 @@ bool loadStoredPage(int processID, unsigned long long pageNum, size_t pageSize, 
 }
 
 
-bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& processes, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder)
+bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& processes, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder, unsigned long long& numPagedIn,
+    unsigned long long& numPagedOut)
 {
     if (pageNum >= process.pageTable.size())
     {
@@ -348,6 +719,7 @@ bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& p
             cerr << "Error: Could not write backing store!";
             return false;
         }
+        numPagedOut++;
         victimOwner->pageTable[static_cast<size_t>(victimPage.pageNum)] = pageEntry{};
     }
     size_t start = selectedFrame * frameBytes;
@@ -362,6 +734,7 @@ bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& p
 
     page.frameIndex = static_cast<int>(selectedFrame);
     page.present = true;
+    numPagedIn++;
     return true;
 }
 
@@ -385,6 +758,8 @@ struct memoryContext
 	const Config& config;
 	unsigned long long& nextLoadOrder;
 	vector<int>& coreSlot;
+    unsigned long long& numPagedIn;
+    unsigned long long& numPagedOut;
 };
 
 void memoryAccessViolation(Process& process, unsigned long long address, memoryContext& context)
@@ -424,7 +799,7 @@ bool addressTranslator(Process& process, unsigned long long virtualAddress, size
 
 	unsigned long long pageNum = virtualAddress / context.config.memoryPerFrame;
 	unsigned long long offset = virtualAddress % context.config.memoryPerFrame;
-    if (!pageLoaded(process, pageNum, context.processes, context.frames, context.physicalMem, context.config, context.nextLoadOrder))
+    if (!pageLoaded(process, pageNum, context.processes, context.frames, context.physicalMem, context.config, context.nextLoadOrder, context.numPagedIn, context.numPagedOut))
     {
         return false;
     }
@@ -553,6 +928,32 @@ bool addressHexParsing(const string& input, unsigned long long& address)
 	{
 		return false;
 	}
+}
+
+bool isIntegerLiteral(const string& token)
+{
+    if (token.empty()) return false;
+    size_t start = (token[0] == '-' || token[0] == '+') ? 1 : 0;
+    if (start == token.size()) return false;
+    for (size_t i = start; i < token.size(); i++)
+    {
+        if (token[i] < '0' || token[i] > '9') return false;
+    }
+    try
+    {
+        size_t consumed = 0;
+        (void)stoll(token, &consumed, 10);
+        return consumed == token.size();
+    }
+    catch (const exception&)
+    {
+        return false;
+    }
+}
+
+bool isValidOperandSyntax(const string& token)
+{
+    return variablenameValidity(token) || isIntegerLiteral(token);
 }
 
 bool readOperand(Process& process, const string& operand, long long& value, memoryContext& context)
@@ -757,27 +1158,39 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
     
 }
 
-    instructionResults printInstruction(Process & process, const instructions & instruction, memoryContext & context)
+    instructionResults printInstruction(Process& process, const instructions& instruction, memoryContext& context)
     {
-        if (instruction.args.size() > 2)
+        if (instruction.args.empty())
         {
-            return instructionResults::INVALID;
+            process.logs.push_back("Hello world from " + process.pName + " !");
+            return instructionResults::COMPLETED;
         }
-        string message = instruction.args.empty() ? "Hello world from " + process.pName + " !" : instruction.args[0];
-        if (instruction.args.size() == 2)
+
+        string message;
+        for (const string& token : instruction.args)
         {
-            if (process.variableAddresses.count(instruction.args[1]) == 0)
+            if (token.rfind("S:", 0) == 0)
+            {
+                message += token.substr(2);
+            }
+            else if (token.rfind("V:", 0) == 0)
+            {
+                string varName = token.substr(2);
+                if (process.variableAddresses.count(varName) == 0)
+                {
+                    return instructionResults::INVALID;
+                }
+                uint16_t value = 0;
+                if (!variableRead(process, varName, value, context))
+                {
+                    return memoryOperationResults(false, process);
+                }
+                message += to_string(value);
+            }
+            else
             {
                 return instructionResults::INVALID;
             }
-
-            uint16_t value = 0;
-            if (!variableRead(process, instruction.args[1], value, context))
-            {
-                return memoryOperationResults(false, process);
-            }
-            message += to_string(value);
-
         }
         process.logs.push_back(message);
         return instructionResults::COMPLETED;
@@ -799,6 +1212,29 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
             return arithmetic(process, instruction, context);
         case instructionsType::PRINT:
             return printInstruction(process, instruction, context);
+        case instructionsType::SLEEP:
+            if (instruction.args.size() != 1 || !isIntegerLiteral(instruction.args[0]))
+            {
+                return instructionResults::INVALID;
+            }
+            if (process.sleepTicksRemaining == 0)
+            {
+                long long ticks = stoll(instruction.args[0]);
+                if (ticks > 1)
+                {
+                    process.sleepTicksRemaining = static_cast<unsigned int>(ticks - 1);
+                    return instructionResults::RETRY;
+                }
+            }
+            else
+            {
+                process.sleepTicksRemaining--;
+                if (process.sleepTicksRemaining > 0)
+                {
+                    return instructionResults::RETRY;
+                }
+            }
+            return instructionResults::COMPLETED;
         default:
             return instructionResults::INVALID;
         }
@@ -875,6 +1311,97 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
 			}
         }
 	}
+    void showMainProcessSMI(
+        const vector<Process>& processes,
+        const vector<int>& coreSlot,
+        const vector<memoryFrame>& frames,
+        const Config& config)
+    {
+        int coresUsed = 0;
+        for (int pid : coreSlot)
+        {
+            if (pid != -1)
+            {
+                coresUsed++;
+            }
+        }
+        int totalCores = static_cast<int>(coreSlot.size());
+        int cpuUtil = (totalCores > 0) ? static_cast<int>((static_cast<double>(coresUsed) / totalCores) * 100.0 + 0.5) : 0;
+
+        unsigned long long occupiedFrames = 0;
+        unordered_map<int, unsigned long long> framesPerPid;
+        for (const memoryFrame& frame : frames)
+        {
+            if (frame.processID != -1)
+            {
+                occupiedFrames++;
+                framesPerPid[frame.processID]++;
+            }
+        }
+
+        unsigned long long usedMemory = occupiedFrames * config.memoryPerFrame;
+        unsigned long long totalMemory = config.overallMemory;
+        int memUtil = (totalMemory > 0) ? static_cast<int>((static_cast<double>(usedMemory) / totalMemory) * 100.0 + 0.5) : 0;
+
+        cout << "\n--------------------------------------------\n";
+        cout << "| PROCESS-SMI V01.00 Driver Version: 01.00 |\n";
+        cout << "--------------------------------------------\n";
+        cout << "CPU-Util: " << cpuUtil << "%\n";
+        cout << "Memory Usage: " << usedMemory << "B / " << totalMemory << "B\n";
+        cout << "Memory Util: " << memUtil << "%\n\n";
+        cout << "============================================\n";
+        cout << "Running processes and memory usage:\n";
+        cout << "--------------------------------------------\n";
+
+        bool anyListed = false;
+        for (const Process& p : processes)
+        {
+            if (p.pState == "RUNNING" || p.pState == "READY")
+            {
+                unsigned long long procMem = framesPerPid[p.pID] * config.memoryPerFrame;
+                cout << p.pName << " " << procMem << "B\n";
+                anyListed = true;
+            }
+        }
+        if (!anyListed)
+        {
+            cout << "No running processes.\n";
+        }
+        cout << "--------------------------------------------\n\n";
+    }
+
+    void showVmstat(
+        const vector<memoryFrame>& frames,
+        const Config& config,
+        unsigned long long idleCpuTicks,
+        unsigned long long activeCpuTicks,
+        unsigned long long totalCpuTicks,
+        unsigned long long numPagedIn,
+        unsigned long long numPagedOut)
+    {
+        unsigned long long occupiedFrames = 0;
+        for (const memoryFrame& frame : frames)
+        {
+            if (frame.processID != -1)
+            {
+                occupiedFrames++;
+            }
+        }
+
+        unsigned long long totalMemory = config.overallMemory;
+        unsigned long long usedMemory = occupiedFrames * config.memoryPerFrame;
+        unsigned long long freeMemory = (totalMemory >= usedMemory) ? (totalMemory - usedMemory) : 0;
+
+        cout << "\n";
+        cout << setw(12) << totalMemory << " B total memory\n";
+        cout << setw(12) << usedMemory << " B used memory\n";
+        cout << setw(12) << freeMemory << " B free memory\n";
+        cout << setw(12) << idleCpuTicks << " idle cpu ticks\n";
+        cout << setw(12) << activeCpuTicks << " active cpu ticks\n";
+        cout << setw(12) << totalCpuTicks << " total cpu ticks\n";
+        cout << setw(12) << numPagedIn << " num paged in\n";
+        cout << setw(12) << numPagedOut << " num paged out\n\n";
+    }
 
 // ====================================
 // Scheduler (Kyan)
@@ -913,14 +1440,14 @@ void readyProcesses(vector<Process>& processes, queue<int>& readyQueue, vector<i
     }
 }
 
-void cpuSetup(int cID, vector<Process>& processes, vector<int>& coreSlot, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder)
+void cpuSetup(int cID, vector<Process>& processes, vector<int>& coreSlot, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder, unsigned long long& numPagedIn, unsigned long long& numPagedOut)
 {
     int pid = coreSlot[cID];
     if (pid == -1)
     {
         return;
     }
-	memoryContext context{ processes, frames, physicalMem, config, nextLoadOrder, coreSlot };
+    memoryContext context{ processes, frames, physicalMem, config, nextLoadOrder, coreSlot, numPagedIn, numPagedOut };
     for (Process& process : processes)
     {
         if (process.pID != pid)
@@ -1037,6 +1564,13 @@ int main() {
     vector<int> coreSlot;
     mutex processMutex;
     atomic<bool> runningScheduler{ false };
+    atomic<bool> generatingProcesses{ false };
+    unsigned long long batchCycleCounter = 0;
+    unsigned long long idleCpuTicks = 0;
+    unsigned long long activeCpuTicks = 0;
+    unsigned long long totalCpuTicks = 0;
+    unsigned long long numPagedIn = 0;
+    unsigned long long numPagedOut = 0;
     thread schedulerThread;
 
     std::cout << "====================================\n";
@@ -1270,57 +1804,67 @@ int main() {
                     while (runningScheduler)
                     {
                         {
-
-                        
-                        lock_guard<mutex> lock(processMutex);
-                        readyProcesses(processes, readyQueue, coreSlot);
-                        for (int c = 0; c < static_cast<int>(coreSlot.size());
-                            c++)
-                        {
-                            int pid = coreSlot[c];
-                            if (pid == -1)
+                            lock_guard<mutex> lock(processMutex);
+                            readyProcesses(processes, readyQueue, coreSlot);
+                            for (int c = 0; c < static_cast<int>(coreSlot.size()); c++)
                             {
-                                continue;
-                            }
-                            cpuSetup(c, processes, coreSlot, frames, physicalMem, config, nextOrder);
-
-                            if (coreSlot[c] != pid)
-                            {
-                                continue;
-                            }
-
-                            if (config.scheduler == "rr")
-                            {
-                                for (Process& process : processes)
+                                totalCpuTicks++;
+                                int pid = coreSlot[c];
+                                if (pid == -1)
                                 {
-                                    if (process.pID != pid)
+                                    idleCpuTicks++;
+                                    continue;
+                                }
+
+                                activeCpuTicks++;
+                                cpuSetup(c, processes, coreSlot, frames, physicalMem, config, nextOrder, numPagedIn, numPagedOut);
+
+                                if (coreSlot[c] != pid)
+                                {
+                                    continue;
+                                }
+
+                                if (config.scheduler == "rr")
+                                {
+                                    for (Process& process : processes)
                                     {
-                                        continue;
+                                        if (process.pID != pid)
+                                        {
+                                            continue;
+                                        }
+                                        process.quantumSlice++;
+                                        if (process.quantumSlice >= config.quantumCycle)
+                                        {
+                                            process.pState = "READY";
+
+                                            ofstream rrlog("rr-debug.txt", ios::app);
+                                            rrlog << process.pName << " | Instructions compeleted: " << process.currInstruction << " | Quantum used: " << process.quantumSlice << "\n";
+
+                                            rrlog.close();
+                                            process.assignedCore = -1;
+                                            process.quantumSlice = 0;
+                                            coreSlot[c] = -1;
+                                            readyQueue.push(pid);
+                                        }
+                                        break;
                                     }
-                                    process.quantumSlice++;
-                                    if (process.quantumSlice >= config.quantumCycle)
-                                    {
-                                        process.pState = "READY";
-
-                                        ofstream rrlog("rr-debug.txt", ios::app);
-                                        rrlog << process.pName << " | Instructions compeleted: " << process.currInstruction << " | Quantum used: " << process.quantumSlice << "\n";
-
-                                        rrlog.close();
-                                        process.assignedCore = -1;
-                                        process.quantumSlice = 0;
-                                        coreSlot[c] = -1;
-                                        readyQueue.push(pid);
-                                        //cout << "RR: " << process.pName << " returned to the ready queue \n ";
-
-
-                                    }
-                                    break;
                                 }
                             }
-                        }
+
+                            if (generatingProcesses)
+                            {
+                                batchCycleCounter++;
+                                if (batchCycleCounter >= config.processFreq)
+                                {
+                                    Process autoProc = genAutoProcess(nextpID++, config, processes);
+                                    processes.push_back(autoProc);
+                                    readyQueue.push(autoProc.pID);
+                                    batchCycleCounter = 0;
+                                }
+                            }
+                        } 
+                        this_thread::sleep_for(chrono::milliseconds(200));
                     }
-                    this_thread::sleep_for(chrono::milliseconds(200));
-                        }
                 });
             cout << "\nInitialization successful!\n\n";
         }
@@ -1388,6 +1932,91 @@ int main() {
 			lock.unlock();
 			processScreen(newProcess.pID, processes, processMutex);
         }
+        else if (command == "screen -c" || command.rfind("screen -c ", 0) == 0)
+        {
+            string remainder = (command.size() > 10) ? trimWhitespace(command.substr(10)) : "";
+
+            size_t sp1 = 0;
+            while (sp1 < remainder.size() && !isspace(static_cast<unsigned char>(remainder[sp1])))
+            {
+                sp1++;
+            }
+            if (sp1 == 0 || sp1 >= remainder.size())
+            {
+                cout << "invalid command\n";
+                continue;
+            }
+            string pName = remainder.substr(0, sp1);
+            string afterName = trimWhitespace(remainder.substr(sp1));
+
+            size_t sp2 = 0;
+            while (sp2 < afterName.size() && !isspace(static_cast<unsigned char>(afterName[sp2])))
+            {
+                sp2++;
+            }
+            if (sp2 == 0 || sp2 >= afterName.size())
+            {
+                cout << "invalid command\n";
+                continue;
+            }
+            string memoryText = afterName.substr(0, sp2);
+            string quotedInstructions = trimWhitespace(afterName.substr(sp2));
+
+            unsigned long long memorySize = 0;
+            try
+            {
+                memorySize = parseConfigNum(memoryText);
+                if (!validMemory(memorySize))
+                {
+                    throw invalid_argument("Invalid memory size value");
+                }
+            }
+            catch (const exception&)
+            {
+                cout << "invalid memory allocation\n";
+                continue;
+            }
+
+            if (quotedInstructions.size() < 2 || quotedInstructions.front() != '"' || quotedInstructions.back() != '"')
+            {
+                cout << "invalid command\n";
+                continue;
+            }
+
+            string rawInstructions = quotedInstructions.substr(1, quotedInstructions.size() - 2);
+            vector<instructions> customProgram;
+            if (!parseCustomInstructionsBlock(rawInstructions, customProgram))
+            {
+                cout << "invalid command\n";
+                continue;
+            }
+
+            unique_lock<mutex> lock(processMutex);
+            bool nameAlreadyExists = any_of(processes.begin(), processes.end(),
+                [&pName](const Process& p) { return p.pName == pName; });
+            if (nameAlreadyExists)
+            {
+                cout << "Error: Name already exists!\n";
+                continue;
+            }
+
+            Process newProcess = createProcess(nextpID++, pName, customProgram.size());
+            newProcess.memorySize = memorySize;
+            unsigned long long pageCount = (memorySize + config.memoryPerFrame - 1) / config.memoryPerFrame;
+            newProcess.pageTable.resize(static_cast<size_t>(pageCount));
+            newProcess.instructions = move(customProgram);
+            processes.push_back(newProcess);
+            readyQueue.push(newProcess.pID);
+
+            cout << "\nProcess was created successfully!\n";
+            cout << "Process Name: " << newProcess.pName << "\n";
+            cout << "Process ID: " << newProcess.pID << "\n";
+            cout << "State: " << newProcess.pState << "\n";
+            cout << "Instructions: " << newProcess.currInstruction << " / " << newProcess.totalInstructions << "\n";
+            cout << "Requested Memory: " << newProcess.memorySize << " bytes\n\n";
+            lock.unlock();
+            processScreen(newProcess.pID, processes, processMutex);
+        }
         else if (command == "screen -r" || command.rfind("screen -r ", 0) == 0)
         {
 			istringstream args(command.substr(9));
@@ -1432,7 +2061,43 @@ int main() {
             lock_guard<mutex> lock(processMutex);
             screenLS(processes, coreSlot);
         }
-
+        else if (command == "process-smi")
+        {
+            lock_guard<mutex> lock(processMutex);
+            showMainProcessSMI(processes, coreSlot, frames, config);
+        }
+        else if (command == "vmstat")
+        {
+            lock_guard<mutex> lock(processMutex);
+            showVmstat(frames, config, idleCpuTicks, activeCpuTicks, totalCpuTicks, numPagedIn, numPagedOut);
+        }
+        else if (command == "scheduler-start" || command == "scheduler-test")
+        {
+            lock_guard<mutex> lock(processMutex);
+            if (generatingProcesses)
+            {
+                cout << "Scheduler batch process generation is already running.\n";
+            }
+            else
+            {
+                batchCycleCounter = 0;
+                generatingProcesses = true;
+                cout << "Scheduler started generating processes.\n";
+            }
+        }
+        else if (command == "scheduler-stop")
+        {
+            lock_guard<mutex> lock(processMutex);
+            if (!generatingProcesses)
+            {
+                cout << "Scheduler batch process generation is not running.\n";
+            }
+            else
+            {
+                generatingProcesses = false;
+                cout << "Scheduler stopped generating processes.\n";
+            }
+        }
         else
         {
             cout << "Unkown command.\n";
