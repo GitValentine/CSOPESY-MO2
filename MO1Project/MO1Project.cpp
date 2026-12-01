@@ -1,4 +1,3 @@
-
 #include <stdexcept>
 #include <iostream>
 #include <fstream>
@@ -161,6 +160,14 @@ struct memoryFrame
     unsigned long long loadOrder = 0;
 };
 
+// Position inside a FOR body (Jek)
+struct loopFrame
+{
+    size_t forIndex = 0;
+    unsigned int iterationsLeft = 0;
+    size_t position = 0;
+};
+
 struct Process
 {
     int pID = 0;
@@ -182,6 +189,9 @@ struct Process
     unsigned long long invalidAddress = 0;
     string memoryErrorTime;
     unsigned int sleepTicksRemaining = 0;
+    size_t topPosition = 0;
+    vector<loopFrame> loopStack;
+    unsigned long long delayTicksRemaining = 0;
 
 };
 
@@ -228,6 +238,106 @@ vector<instructions> genInstructions(unsigned long long count, unsigned long lon
         }
 		program.push_back(instruction);
     }
+    return program;
+}
+
+// ====================================
+// Random instruction generation (Jek)
+// ====================================
+const int maxForDepth = 3;
+const unsigned long long maxCustomExecuted = 1000000;
+
+// Fills block with instructions whose total executed count (FOR bodies x repeats) is exactly budget
+void fillInstructionBlock(vector<instructions>& block, unsigned long long budget, int depth, unsigned long long memorySize, set<string>& declared)
+{
+    unsigned long long lowestAddress = memorySize > 64 ? 64 : memorySize - 2;
+
+    while (budget > 0)
+    {
+        instructions instruction;
+        unsigned long long choice = randomInRange(0, 7);
+        string variable = "var" + to_string(randomInRange(0, 5));
+
+        if (choice == 5 && (depth >= maxForDepth || budget < 2))
+        {
+            choice = 3;
+        }
+        if (choice == 3 && declared.empty())
+        {
+            choice = 0;
+        }
+
+        switch (choice)
+        {
+        case 0:
+            instruction.type = instructionsType::DECLARE;
+            instruction.args = { variable, to_string(randomInRange(0, 65535)) };
+            declared.insert(variable);
+            break;
+        case 1:
+        case 2:
+        {
+            instruction.type = choice == 1 ? instructionsType::ADD : instructionsType::SUBTRACT;
+            string left = declared.empty() ? to_string(randomInRange(0, 100)) : *next(declared.begin(), static_cast<long>(randomInRange(0, declared.size() - 1)));
+            string right = (randomInRange(0, 1) == 0 || declared.empty()) ? to_string(randomInRange(0, 100)) : *next(declared.begin(), static_cast<long>(randomInRange(0, declared.size() - 1)));
+            instruction.args = { variable, left, right };
+            declared.insert(variable);
+            break;
+        }
+        case 3:
+        {
+            instruction.type = instructionsType::PRINT;
+            string name = *next(declared.begin(), static_cast<long>(randomInRange(0, declared.size() - 1)));
+            instruction.args = { "S:Value of " + name + ": ", "V:" + name };
+            break;
+        }
+        case 4:
+            instruction.type = instructionsType::SLEEP;
+            instruction.args = { to_string(randomInRange(1, 5)) };
+            break;
+        case 5:
+        {
+            instruction.type = instructionsType::FOR;
+            instruction.repeats = static_cast<unsigned int>(randomInRange(2, min<unsigned long long>(5, budget)));
+            unsigned long long bodyBudget = randomInRange(1, budget / instruction.repeats);
+            fillInstructionBlock(instruction.body, bodyBudget, depth + 1, memorySize, declared);
+            budget -= static_cast<unsigned long long>(instruction.repeats) * bodyBudget - 1;
+            break;
+        }
+        case 6:
+        case 7:
+        {
+            unsigned long long address = lowestAddress + 2 * randomInRange(0, (memorySize - 2 - lowestAddress) / 2);
+            ostringstream hexAddress;
+            hexAddress << "0x" << hex << address;
+            if (choice == 6)
+            {
+                instruction.type = instructionsType::READ;
+                instruction.args = { variable, hexAddress.str() };
+                declared.insert(variable);
+            }
+            else
+            {
+                instruction.type = instructionsType::WRITE;
+                instruction.args = { hexAddress.str(), declared.empty() ? to_string(randomInRange(0, 65535)) : *declared.begin() };
+            }
+            break;
+        }
+        }
+        block.push_back(instruction);
+        budget--;
+    }
+}
+
+vector<instructions> genRandomInstructions(unsigned long long count, unsigned long long memorySize)
+{
+    if (memorySize < 64)
+    {
+        throw invalid_argument("Memory size must be at least 64 bytes");
+    }
+    vector<instructions> program;
+    set<string> declared;
+    fillInstructionBlock(program, count, 0, memorySize, declared);
     return program;
 }
 
@@ -336,7 +446,10 @@ bool parsePrintExpression(const string& exprRaw, vector<string>& outTokens)
     return true;
 }
 
-bool parseSingleInstruction(const string& rawLine, instructions& outInst)
+// Recursive pars for FOR loop (Jek)
+bool parseStatementList(const string& text, int forDepth, vector<instructions>& out);
+
+bool parseSingleInstruction(const string& rawLine, instructions& outInst, int forDepth)
 {
     string line = trimWhitespace(rawLine);
     if (line.empty())
@@ -375,6 +488,74 @@ bool parseSingleInstruction(const string& rawLine, instructions& outInst)
             return parsePrintExpression(rest.substr(1, rest.size() - 2), outInst.args);
         }
         return parsePrintExpression(rest, outInst.args);
+    }
+
+    // Nested FOR loops (Jek)
+    if (opcode == "FOR")
+    {
+        if (forDepth >= maxForDepth || rest.size() < 2 || rest.front() != '(' || rest.back() != ')')
+        {
+            return false;
+        }
+        string inner = trimWhitespace(rest.substr(1, rest.size() - 2));
+        if (inner.empty() || inner.front() != '[')
+        {
+            return false;
+        }
+
+        size_t close = string::npos;
+        bool inQuotes = false;
+        int bracketDepth = 0;
+        for (size_t i = 0; i < inner.size(); i++)
+        {
+            char c = inner[i];
+            if (c == '"' && (i == 0 || inner[i - 1] != '\\'))
+            {
+                inQuotes = !inQuotes;
+            }
+            else if (!inQuotes && c == '[')
+            {
+                bracketDepth++;
+            }
+            else if (!inQuotes && c == ']')
+            {
+                bracketDepth--;
+                if (bracketDepth == 0)
+                {
+                    close = i;
+                    break;
+                }
+            }
+        }
+        if (close == string::npos)
+        {
+            return false;
+        }
+
+        string after = trimWhitespace(inner.substr(close + 1));
+        if (after.empty() || after.front() != ',')
+        {
+            return false;
+        }
+        unsigned long long repeats = 0;
+        try
+        {
+            repeats = parseConfigNum(trimWhitespace(after.substr(1)));
+        }
+        catch (const exception&)
+        {
+            return false;
+        }
+        if (repeats == 0)
+        {
+            return false;
+        }
+
+        outInst.type = instructionsType::FOR;
+        outInst.repeats = static_cast<unsigned int>(repeats);
+        outInst.args.clear();
+        outInst.body.clear();
+        return parseStatementList(inner.substr(1, close - 1), forDepth + 1, outInst.body);
     }
 
     if (!rest.empty() && rest.front() == '(')
@@ -449,6 +630,77 @@ bool parseSingleInstruction(const string& rawLine, instructions& outInst)
     return false;
 }
 
+bool splitStatements(const string& text, vector<string>& statements)
+{
+    statements.clear();
+    string current;
+    bool inQuotes = false;
+    int depth = 0;
+
+    for (size_t i = 0; i < text.size(); i++)
+    {
+        char c = text[i];
+        if (c == '"' && (i == 0 || text[i - 1] != '\\'))
+        {
+            inQuotes = !inQuotes;
+            current += c;
+        }
+        else if (!inQuotes && (c == '(' || c == '['))
+        {
+            depth++;
+            current += c;
+        }
+        else if (!inQuotes && (c == ')' || c == ']'))
+        {
+            depth--;
+            if (depth < 0)
+            {
+                return false;
+            }
+            current += c;
+        }
+        else if (!inQuotes && depth == 0 && c == ';')
+        {
+            statements.push_back(trimWhitespace(current));
+            current.clear();
+        }
+        else
+        {
+            current += c;
+        }
+    }
+    if (inQuotes || depth != 0)
+    {
+        return false;
+    }
+
+    string trailing = trimWhitespace(current);
+    if (!trailing.empty())
+    {
+        statements.push_back(trailing);
+    }
+    return true;
+}
+
+bool parseStatementList(const string& text, int forDepth, vector<instructions>& out)
+{
+    vector<string> statements;
+    if (!splitStatements(text, statements) || statements.empty())
+    {
+        return false;
+    }
+    for (const string& stmt : statements)
+    {
+        instructions parsed;
+        if (!parseSingleInstruction(stmt, parsed, forDepth))
+        {
+            return false;
+        }
+        out.push_back(parsed);
+    }
+    return true;
+}
+
 bool parseCustomInstructionsBlock(const string& rawBlock, vector<instructions>& outProgram)
 {
     outProgram.clear();
@@ -469,36 +721,9 @@ bool parseCustomInstructionsBlock(const string& rawBlock, vector<instructions>& 
     }
 
     vector<string> statements;
-    string current;
-    bool inQuotes = false;
-
-    for (size_t i = 0; i < unescaped.size(); i++)
-    {
-        char c = unescaped[i];
-        if (c == '"' && (i == 0 || unescaped[i - 1] != '\\'))
-        {
-            inQuotes = !inQuotes;
-            current += c;
-        }
-        else if (!inQuotes && c == ';')
-        {
-            statements.push_back(trimWhitespace(current));
-            current.clear();
-        }
-        else
-        {
-            current += c;
-        }
-    }
-    if (inQuotes)
+    if (!splitStatements(unescaped, statements))
     {
         return false;
-    }
-
-    string trailing = trimWhitespace(current);
-    if (!trailing.empty())
-    {
-        statements.push_back(trailing);
     }
 
     if (statements.empty() || statements.size() > 50)
@@ -509,7 +734,7 @@ bool parseCustomInstructionsBlock(const string& rawBlock, vector<instructions>& 
     for (const string& stmt : statements)
     {
         instructions parsed;
-        if (!parseSingleInstruction(stmt, parsed))
+        if (!parseSingleInstruction(stmt, parsed, 0))
         {
             return false;
         }
@@ -517,6 +742,35 @@ bool parseCustomInstructionsBlock(const string& rawBlock, vector<instructions>& 
     }
 
     return outProgram.size() >= 1 && outProgram.size() <= 50;
+}
+
+// Counts how many instructions the program executes once FOR bodies are repeated (Jek)
+bool countExecuted(const vector<instructions>& block, unsigned long long& total)
+{
+    total = 0;
+    for (const instructions& instruction : block)
+    {
+        unsigned long long amount = 1;
+        if (instruction.type == instructionsType::FOR)
+        {
+            unsigned long long bodyCount = 0;
+            if (!countExecuted(instruction.body, bodyCount))
+            {
+                return false;
+            }
+            if (bodyCount > maxCustomExecuted / instruction.repeats)
+            {
+                return false;
+            }
+            amount = bodyCount * instruction.repeats;
+        }
+        total += amount;
+        if (total > maxCustomExecuted)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // ====================================
@@ -553,7 +807,7 @@ Process genAutoProcess(int pid, const Config& config, const vector<Process>& exi
     newProcess.memorySize = memSize;
     unsigned long long pageCount = (memSize + config.memoryPerFrame - 1) / config.memoryPerFrame;
     newProcess.pageTable.resize(static_cast<size_t>(pageCount));
-    newProcess.instructions = genInstructions(newProcess.totalInstructions, newProcess.memorySize);
+    newProcess.instructions = genRandomInstructions(newProcess.totalInstructions, newProcess.memorySize);
     return newProcess;
 }
 
@@ -992,7 +1246,7 @@ bool readOperand(Process& process, const string& operand, long long& value, memo
 
 enum class instructionResults
 {
-    COMPLETED, RETRY, INVALID, TERMINATED
+    COMPLETED, RETRY, INVALID, TERMINATED, SLEEPING
 };
 
 instructionResults memoryOperationResults(bool success, const Process& process)
@@ -1212,29 +1466,24 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
             return arithmetic(process, instruction, context);
         case instructionsType::PRINT:
             return printInstruction(process, instruction, context);
-        case instructionsType::SLEEP:
+        case instructionsType::SLEEP: // SLEEP gives up the core until it wakes
+        {
             if (instruction.args.size() != 1 || !isIntegerLiteral(instruction.args[0]))
             {
                 return instructionResults::INVALID;
             }
-            if (process.sleepTicksRemaining == 0)
+            long long ticks = stoll(instruction.args[0]);
+            if (ticks < 0 || ticks > 255)
             {
-                long long ticks = stoll(instruction.args[0]);
-                if (ticks > 1)
-                {
-                    process.sleepTicksRemaining = static_cast<unsigned int>(ticks - 1);
-                    return instructionResults::RETRY;
-                }
+                return instructionResults::INVALID;
             }
-            else
+            if (ticks == 0)
             {
-                process.sleepTicksRemaining--;
-                if (process.sleepTicksRemaining > 0)
-                {
-                    return instructionResults::RETRY;
-                }
+                return instructionResults::COMPLETED;
             }
-            return instructionResults::COMPLETED;
+            process.sleepTicksRemaining = static_cast<unsigned int>(ticks);
+            return instructionResults::SLEEPING;
+        }
         default:
             return instructionResults::INVALID;
         }
@@ -1356,7 +1605,7 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
         bool anyListed = false;
         for (const Process& p : processes)
         {
-            if (p.pState == "RUNNING" || p.pState == "READY")
+            if (p.pState == "RUNNING" || p.pState == "READY" || p.pState == "SLEEPING")
             {
                 unsigned long long procMem = framesPerPid[p.pID] * config.memoryPerFrame;
                 cout << p.pName << " " << procMem << "B\n";
@@ -1440,6 +1689,88 @@ void readyProcesses(vector<Process>& processes, queue<int>& readyQueue, vector<i
     }
 }
 
+// Moves SLEEPING processes toward READY; one call is one CPU tick
+void wakeSleepingProcesses(vector<Process>& processes, queue<int>& readyQueue)
+{
+    for (Process& process : processes)
+    {
+        if (process.pState != "SLEEPING")
+        {
+            continue;
+        }
+        if (process.sleepTicksRemaining > 0)
+        {
+            process.sleepTicksRemaining--;
+        }
+        if (process.sleepTicksRemaining == 0)
+        {
+            process.pState = "READY";
+            readyQueue.push(process.pID);
+        }
+    }
+}
+
+// FOR loop executio for the cursor
+size_t& cursorPosition(Process& process)
+{
+    return process.loopStack.empty() ? process.topPosition : process.loopStack.back().position;
+}
+
+const vector<instructions>& currentBlock(const Process& process)
+{
+    const vector<instructions>* block = &process.instructions;
+    for (const loopFrame& frame : process.loopStack)
+    {
+        block = &(*block)[frame.forIndex].body;
+    }
+    return *block;
+}
+
+// Return the next non-FOR instruction (Jek)
+const instructions* peekInstruction(Process& process)
+{
+    while (true)
+    {
+        const vector<instructions>& block = currentBlock(process);
+        size_t position = cursorPosition(process);
+
+        if (position >= block.size())
+        {
+            if (process.loopStack.empty())
+            {
+                return nullptr;
+            }
+            loopFrame& frame = process.loopStack.back();
+            frame.iterationsLeft--;
+            if (frame.iterationsLeft == 0)
+            {
+                process.loopStack.pop_back();
+            }
+            else
+            {
+                frame.position = 0;
+            }
+            continue;
+        }
+
+        const instructions& instruction = block[position];
+        if (instruction.type != instructionsType::FOR)
+        {
+            return &instruction;
+        }
+        cursorPosition(process)++;
+        if (instruction.repeats > 0 && !instruction.body.empty())
+        {
+            process.loopStack.push_back(loopFrame{ position, instruction.repeats, 0 });
+        }
+    }
+}
+
+void advanceInstruction(Process& process)
+{
+    cursorPosition(process)++;
+}
+
 void cpuSetup(int cID, vector<Process>& processes, vector<int>& coreSlot, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder, unsigned long long& numPagedIn, unsigned long long& numPagedOut)
 {
     int pid = coreSlot[cID];
@@ -1459,13 +1790,18 @@ void cpuSetup(int cID, vector<Process>& processes, vector<int>& coreSlot, vector
         {
             return;
         }
+        if (process.delayTicksRemaining > 0)
+        {
+            process.delayTicksRemaining--;
+            return;
+        }
         if (process.currInstruction < process.totalInstructions)
         {
             instructionResults result = instructionResults::INVALID;
-			if (process.currInstruction < process.instructions.size())
+			const instructions* instruction = peekInstruction(process);
+			if (instruction != nullptr)
 			{
-				const instructions& instruction = process.instructions[static_cast<size_t>(process.currInstruction)];
-				result = executeInstruction(process, instruction, context);
+				result = executeInstruction(process, *instruction, context);
 			}
             if (result == instructionResults::RETRY || result == instructionResults::TERMINATED)
             {
@@ -1482,6 +1818,15 @@ void cpuSetup(int cID, vector<Process>& processes, vector<int>& coreSlot, vector
                 return;
 			}
             process.currInstruction++;
+            advanceInstruction(process); 
+            if (result == instructionResults::SLEEPING)
+            {
+                process.pState = "SLEEPING";
+                process.assignedCore = -1;
+                coreSlot[cID] = -1;
+                return;
+            }
+            process.delayTicksRemaining = config.delays; 
         }
 
         if (process.currInstruction >= process.totalInstructions)
@@ -1500,7 +1845,8 @@ void cpuSetup(int cID, vector<Process>& processes, vector<int>& coreSlot, vector
 // ====================================
 // Process Listing (Kyan)
 // ====================================
-void screenLS(const vector<Process>& processes, const vector<int>& coreSlot)
+// Utilization report (Jek)
+void utilReport(ostream& output, const vector<Process>& processes, const vector<int>& coreSlot)
 {
     int coresUtilized = 0;
     for (int pid : coreSlot)
@@ -1520,32 +1866,35 @@ void screenLS(const vector<Process>& processes, const vector<int>& coreSlot)
         cpuUtil = (static_cast<double>(coresUtilized) / totalCores) * 100;
 
     }
-    cout << "\n CPU Utilization: " << fixed << setprecision(2) << cpuUtil << "%\n";
-    cout << "Cores Used: " << coresUtilized << "\n";
-    cout << "Cores Available: " << coresReady << "\n";
+    output << "\n CPU Utilization: " << fixed << setprecision(2) << cpuUtil << "%\n";
+    output << "Cores Used: " << coresUtilized << "\n";
+    output << "Cores Available: " << coresReady << "\n";
 
-    cout << "\nRunning / Ready Processes: \n";
-
-    for (const Process& p : processes)
-    {
-        if (p.pState != "FINISHED")
-        {
-            cout << p.pName << " | PID: " << p.pID << " | State: " << p.pState << " | " << p.currInstruction << "/" << p.totalInstructions << "\n";
-
-
-        }
-    }
-
-    cout << "\nFinished processes:\n";
+    output << "\nRunning / Ready Processes: \n";
 
     for (const Process& p : processes)
     {
-        if (p.pState == "FINISHED")
+        if (p.pState != "FINISHED" && p.pState != "TERMINATED")
         {
-            cout << p.pName << " | PID: " << p.pID << " | FINISHED" << " | " << p.currInstruction << "/" << p.totalInstructions << "\n";
+            output << p.pName << " | PID: " << p.pID << " | State: " << p.pState << " | " << p.currInstruction << "/" << p.totalInstructions << "\n";
         }
     }
-    cout << "\n";
+
+    output << "\nFinished processes:\n";
+
+    for (const Process& p : processes)
+    {
+        if (p.pState == "FINISHED" || p.pState == "TERMINATED")
+        {
+            output << p.pName << " | PID: " << p.pID << " | " << p.pState << " | " << p.currInstruction << "/" << p.totalInstructions << "\n";
+        }
+    }
+    output << "\n";
+}
+
+void screenLS(const vector<Process>& processes, const vector<int>& coreSlot)
+{
+    utilReport(cout, processes, coreSlot);
 }
 
 // ====================================
@@ -1805,6 +2154,7 @@ int main() {
                     {
                         {
                             lock_guard<mutex> lock(processMutex);
+                            wakeSleepingProcesses(processes, readyQueue);
                             readyProcesses(processes, readyQueue, coreSlot);
                             for (int c = 0; c < static_cast<int>(coreSlot.size()); c++)
                             {
@@ -1949,18 +2299,29 @@ int main() {
             string pName = remainder.substr(0, sp1);
             string afterName = trimWhitespace(remainder.substr(sp1));
 
-            size_t sp2 = 0;
-            while (sp2 < afterName.size() && !isspace(static_cast<unsigned char>(afterName[sp2])))
+            string memoryText;
+            string quotedInstructions;
+            if (!afterName.empty() && afterName.front() == '"')
             {
-                sp2++;
+                // memory size left out (as in the sample commands): use max-mem-per-proc
+                quotedInstructions = afterName;
+                memoryText = to_string(config.maxMemory);
             }
-            if (sp2 == 0 || sp2 >= afterName.size())
+            else
             {
-                cout << "invalid command\n";
-                continue;
+                size_t sp2 = 0;
+                while (sp2 < afterName.size() && !isspace(static_cast<unsigned char>(afterName[sp2])))
+                {
+                    sp2++;
+                }
+                if (sp2 == 0 || sp2 >= afterName.size())
+                {
+                    cout << "invalid command\n";
+                    continue;
+                }
+                memoryText = afterName.substr(0, sp2);
+                quotedInstructions = trimWhitespace(afterName.substr(sp2));
             }
-            string memoryText = afterName.substr(0, sp2);
-            string quotedInstructions = trimWhitespace(afterName.substr(sp2));
 
             unsigned long long memorySize = 0;
             try
@@ -1991,6 +2352,14 @@ int main() {
                 continue;
             }
 
+            // a FOR counts as its body x repeats (Jek)
+            unsigned long long executedCount = 0;
+            if (!countExecuted(customProgram, executedCount))
+            {
+                cout << "invalid command\n";
+                continue;
+            }
+
             unique_lock<mutex> lock(processMutex);
             bool nameAlreadyExists = any_of(processes.begin(), processes.end(),
                 [&pName](const Process& p) { return p.pName == pName; });
@@ -2000,7 +2369,7 @@ int main() {
                 continue;
             }
 
-            Process newProcess = createProcess(nextpID++, pName, customProgram.size());
+            Process newProcess = createProcess(nextpID++, pName, executedCount);
             newProcess.memorySize = memorySize;
             unsigned long long pageCount = (memorySize + config.memoryPerFrame - 1) / config.memoryPerFrame;
             newProcess.pageTable.resize(static_cast<size_t>(pageCount));
@@ -2035,7 +2404,7 @@ int main() {
 				auto found = find_if(processes.begin(), processes.end(), [&name](const Process& p) { return p.pName == name; });
 				if (found == processes.end())
 				{
-					cout << "Process " << name << " not found\n";
+					cout << "Process " << name << " not found.\n";
 					continue;
 				}
                 else if (found->memoryViolated)
@@ -2044,7 +2413,7 @@ int main() {
                 }
                 else if (found->pState == "FINISHED" || found->pState == "TERMINATED")
                 {
-                    cout << "Process " << name << " not found\n";
+                    cout << "Process " << name << " not found.\n";
                 }
                 else
                 {
@@ -2061,6 +2430,22 @@ int main() {
             lock_guard<mutex> lock(processMutex);
             screenLS(processes, coreSlot);
         }
+        // (Jek)
+        else if (command == "report-util")
+        {
+            lock_guard<mutex> lock(processMutex);
+            ofstream reportFile("csopesy-log.txt", ios::trunc);
+            if (!reportFile)
+            {
+                cout << "Error: Could not create csopesy-log.txt\n";
+            }
+            else
+            {
+                utilReport(reportFile, processes, coreSlot);
+                reportFile.close();
+                cout << "Report generated at csopesy-log.txt!\n";
+            }
+        }
         else if (command == "process-smi")
         {
             lock_guard<mutex> lock(processMutex);
@@ -2071,7 +2456,7 @@ int main() {
             lock_guard<mutex> lock(processMutex);
             showVmstat(frames, config, idleCpuTicks, activeCpuTicks, totalCpuTicks, numPagedIn, numPagedOut);
         }
-        else if (command == "scheduler-start" || command == "scheduler-test")
+        else if (command == "scheduler-start" || command == "scheduler-test" || command == "scheduler_start")
         {
             lock_guard<mutex> lock(processMutex);
             if (generatingProcesses)
@@ -2100,7 +2485,7 @@ int main() {
         }
         else
         {
-            cout << "Unkown command.\n";
+            cout << "Unknown command.\n";
         }
     }
     runningScheduler = false;
