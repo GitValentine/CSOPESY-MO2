@@ -18,15 +18,16 @@ Inside a process screen, `process-smi` refreshes progress and PRINT logs, and `e
 - Memory-backed variables, 16-bit value clamping, and access-violation handling.
 - DECLARE, READ, WRITE, ADD, SUBTRACT, and PRINT execution.
 - Process screens, log viewing, and FCFS/Round Robin integration.
+- `screen -c` custom process instructions and input parsing (including PRINT expression concatenation).
+- Main-console memory reports (`process-smi` and `vmstat`) and CPU tick accounting.
+- `SLEEP` instruction execution.
+- Automatic process generation (`scheduler-start` / `scheduler-test` and `scheduler-stop`) with randomized instruction counts and power-of-2 memory sizes.
 
 The current generated workload repeats a predictable sequence to test these six instruction types. Random instruction generation is still pending.
 
 ## Remaining work
 
-- `screen -c` custom process instructions and input parsing.
-- Main-console memory reports: `process-smi` and `vmstat`.
-- Automatic process generation and scheduler start/stop commands.
-- SLEEP, nested FOR loops, CPU tick accounting, and execution delays.
+- Nested FOR loops, CPU tick accounting, and execution delays.
 - Utilization reports, full requirements testing, presentation, and demonstration recording.
 
 Only the source, Visual Studio solution/project files, configuration, and repository documentation are included. The original project name is retained to keep its existing build paths intact. Build outputs, personal IDE settings, generated backing-store/log files, backups, and reference documents are excluded.
