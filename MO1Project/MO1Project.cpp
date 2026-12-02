@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cctype>
 #include <random>
+#include <limits>
 
 using namespace std;
 
@@ -60,9 +61,9 @@ unsigned long long parseConfigNum(const string& value)
     }
 
     unsigned long long number = stoull(value);
-    if (number > 4294967295ULL)
+    if (number > 4294967296ULL)
     {
-        throw out_of_range("Number exceed uint32 range");
+        throw out_of_range("Number exceed allowed range");
     }
     return number;
 }
@@ -245,7 +246,7 @@ vector<instructions> genInstructions(unsigned long long count, unsigned long lon
 // Random instruction generation (Jek)
 // ====================================
 const int maxForDepth = 3;
-const unsigned long long maxCustomExecuted = 1000000;
+const unsigned long long maxCustomExecuted = numeric_limits<unsigned long long>::max();
 
 // Fills block with instructions whose total executed count (FOR bodies x repeats) is exactly budget
 void fillInstructionBlock(vector<instructions>& block, unsigned long long budget, int depth, unsigned long long memorySize, set<string>& declared)
@@ -287,8 +288,7 @@ void fillInstructionBlock(vector<instructions>& block, unsigned long long budget
         case 3:
         {
             instruction.type = instructionsType::PRINT;
-            string name = *next(declared.begin(), static_cast<long>(randomInRange(0, declared.size() - 1)));
-            instruction.args = { "S:Value of " + name + ": ", "V:" + name };
+            instruction.args.clear();
             break;
         }
         case 4:
@@ -546,7 +546,7 @@ bool parseSingleInstruction(const string& rawLine, instructions& outInst, int fo
         {
             return false;
         }
-        if (repeats == 0)
+        if (repeats == 0 || repeats > 4294967295ULL)
         {
             return false;
         }
@@ -764,11 +764,11 @@ bool countExecuted(const vector<instructions>& block, unsigned long long& total)
             }
             amount = bodyCount * instruction.repeats;
         }
-        total += amount;
-        if (total > maxCustomExecuted)
-        {
-            return false;
-        }
+		if (amount > maxCustomExecuted - total)
+		{
+			return false;
+		}
+		total += amount;
     }
     return true;
 }
@@ -791,15 +791,13 @@ Process genAutoProcess(int pid, const Config& config, const vector<Process>& exi
 {
     ostringstream nameBuilder;
     nameBuilder << "process" << setw(2) << setfill('0') << pid;
-    string candidateName = nameBuilder.str();
-
-    bool exists = any_of(existingProcesses.begin(), existingProcesses.end(),
-        [&candidateName](const Process& p) { return p.pName == candidateName; });
-    if (exists)
-    {
-        candidateName += "_" + to_string(pid);
-    }
-
+	const string baseName = nameBuilder.str();
+    string candidateName = baseName;
+    unsigned long long suffix = 1;
+	while (any_of(existingProcesses.begin(), existingProcesses.end(), [&candidateName](const Process& p) { return p.pName == candidateName; }))
+	{
+		candidateName = baseName + "_" + to_string(suffix++);
+	}
     unsigned long long insCount = randomInRange(config.minIns, config.maxIns);
     unsigned long long memSize = randomPowerOfTwoMemory(config.minMemory, config.maxMemory);
 
@@ -1620,6 +1618,7 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
     }
 
     void showVmstat(
+		const vector<Process>& processes,
         const vector<memoryFrame>& frames,
         const Config& config,
         unsigned long long idleCpuTicks,
@@ -1628,6 +1627,36 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
         unsigned long long numPagedIn,
         unsigned long long numPagedOut)
     {
+		unsigned long long activeProcesses = 0;
+		unsigned long long inactiveProcesses = 0;
+		unsigned long long finishedProcesses = 0;
+		unsigned long long terminatedProcesses = 0;
+
+		for (const Process& process : processes)
+		{
+			if (process.pState == "RUNNING" || process.pState == "READY")
+			{
+				activeProcesses++;
+			}
+			else if (process.pState == "SLEEPING")
+			{
+				inactiveProcesses++;
+			}
+			else if (process.pState == "FINISHED")
+			{
+				finishedProcesses++;
+			}
+			else if (process.pState == "TERMINATED")
+			{
+				terminatedProcesses++;
+			}
+		}
+
+		cout << "\n";
+		cout << setw(12) << activeProcesses << " active processes\n";
+		cout << setw(12) << inactiveProcesses << " inactive processes\n";
+		cout << setw(12) << finishedProcesses << " finished processes\n";
+		cout << setw(12) << terminatedProcesses << " terminated processes\n";
         unsigned long long occupiedFrames = 0;
         for (const memoryFrame& frame : frames)
         {
@@ -2212,6 +2241,7 @@ int main() {
                                     batchCycleCounter = 0;
                                 }
                             }
+                            readyProcesses(processes, readyQueue, coreSlot);
                         } 
                         this_thread::sleep_for(chrono::milliseconds(200));
                     }
@@ -2265,11 +2295,12 @@ int main() {
                 cout << "Error: Name already exists! \n";
                 continue;
             }
-            Process newProcess = createProcess(nextpID++, pName, config.minIns);
-            newProcess.memorySize = memorySize; 
-            unsigned long long pageCount = (memorySize + config.memoryPerFrame - 1) / config.memoryPerFrame;
-            newProcess.pageTable.resize(static_cast<size_t>(pageCount));
-			newProcess.instructions = genInstructions(newProcess.totalInstructions, newProcess.memorySize);
+			unsigned long long instructionCount = randomInRange(config.minIns, config.maxIns);
+			Process newProcess = createProcess(nextpID++, pName, instructionCount);
+			newProcess.memorySize = memorySize;
+			unsigned long long pageCount = (memorySize + config.memoryPerFrame - 1) / config.memoryPerFrame;
+			newProcess.pageTable.resize(static_cast<size_t>(pageCount));
+			newProcess.instructions = genRandomInstructions(newProcess.totalInstructions, newProcess.memorySize);
             processes.push_back(newProcess);
             readyQueue.push(newProcess.pID);
 
@@ -2454,7 +2485,7 @@ int main() {
         else if (command == "vmstat")
         {
             lock_guard<mutex> lock(processMutex);
-            showVmstat(frames, config, idleCpuTicks, activeCpuTicks, totalCpuTicks, numPagedIn, numPagedOut);
+            showVmstat(processes, frames, config, idleCpuTicks, activeCpuTicks, totalCpuTicks, numPagedIn, numPagedOut);
         }
         else if (command == "scheduler-start" || command == "scheduler-test" || command == "scheduler_start")
         {
