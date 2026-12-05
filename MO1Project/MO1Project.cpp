@@ -1,5 +1,7 @@
 #include <stdexcept>
 #include <iostream>
+#include <map>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <set>
@@ -19,6 +21,7 @@
 #include <cctype>
 #include <random>
 #include <limits>
+
 
 using namespace std;
 
@@ -196,6 +199,41 @@ struct Process
 
 };
 
+size_t workingSetPageCount(const Process& process, const Config& config, size_t frameCount)
+{
+    if (process.pageTable.size() > frameCount)
+    {
+        return process.pageTable.size();
+    }
+
+    size_t perCore = max<size_t>(1, frameCount / static_cast<size_t>(max(1, config.numCPU)));
+
+    return min(process.pageTable.size(), perCore);
+}
+
+bool isMemReady(const Process& process, const Config& config, size_t frameCount)
+{
+    size_t target = workingSetPageCount(process, config, frameCount);
+
+    return all_of(process.pageTable.begin(), process.pageTable.begin() + target, [](const pageEntry& page) { return page.present; });
+}
+
+int runningCoreCount(const vector<Process>& processes, const vector<int>& coreSlot)
+{
+    int count = 0;
+
+    for (int pid : coreSlot)
+    {
+        auto process = find_if(processes.begin(), processes.end(), [pid](const Process& p) { return p.pID == pid; });
+
+        if (pid != -1 && process != processes.end() && process->pState == "RUNNING")
+        {
+            count++;
+        }
+    }
+
+    return count;
+}
 
 vector<instructions> genInstructions(unsigned long long count, unsigned long long memorySize)
 {
@@ -257,7 +295,8 @@ void fillInstructionBlock(vector<instructions>& block, unsigned long long budget
     {
         instructions instruction;
         unsigned long long choice = randomInRange(0, 7);
-        string variable = "var" + to_string(randomInRange(0, 5));
+        unsigned long long variableCount = min(6ULL, memorySize / 2);
+        string variable = "var" + to_string(randomInRange(0, variableCount - 1));
 
         if (choice == 5 && (depth >= maxForDepth || budget < 2))
         {
@@ -331,9 +370,9 @@ void fillInstructionBlock(vector<instructions>& block, unsigned long long budget
 
 vector<instructions> genRandomInstructions(unsigned long long count, unsigned long long memorySize)
 {
-    if (memorySize < 64)
+    if (memorySize < 2)
     {
-        throw invalid_argument("Memory size must be at least 64 bytes");
+        throw invalid_argument("Memory size must be at least 2 bytes");
     }
     vector<instructions> program;
     set<string> declared;
@@ -829,78 +868,95 @@ string getTimestamp() {
     return string(buffer);
 }
 
+map<pair<int, unsigned long long>, streampos> backingStoreIndex;
+fstream backingStoreFile;
+
+bool clearBS()
+{
+    if (backingStoreFile.is_open())
+        backingStoreFile.close();
+
+    backingStoreFile.clear();
+    backingStoreIndex.clear();
+    backingStoreFile.open("csopesy-backing-store.txt",
+        ios::in | ios::out | ios::trunc);
+
+    return backingStoreFile.is_open();
+}
+
 bool storePage(int processID, unsigned long long pageNum, const vector<uint8_t>& bytes)
 {
-    ofstream file("csopesy-backing-store.txt", ios::app);
-    if (!file)
+    if (!backingStoreFile.is_open())
+    {
+        return false;
+    }
+    auto& file = backingStoreFile;
+    file.clear();
+    file.seekp(0, ios::end);
+
+    streampos offset = file.tellp();
+    if (offset == streampos(-1))
     {
         return false;
     }
     file << processID << ' ' << pageNum << ' ' << bytes.size();
-
     for (uint8_t byte : bytes)
     {
         file << ' ' << static_cast<unsigned int>(byte);
-
     }
     file << '\n';
-    file.close();
-    return !file.fail();
+    file.flush();
 
+    if (file.fail())
+    {
+        return false;
+    }
+    backingStoreIndex[{processID, pageNum}] = offset;
+    return true;
 }
 
 bool loadStoredPage(int processID, unsigned long long pageNum, size_t pageSize, vector<uint8_t>& bytes)
 {
     bytes.assign(pageSize, 0);
-    ifstream file("csopesy-backing-store.txt");
-    if (!file)
+    if (!backingStoreFile.is_open())
     {
         return false;
     }
-    string line;
-    while (getline(file, line))
+
+    auto& file = backingStoreFile;
+    auto saved = backingStoreIndex.find({ processID, pageNum });
+
+    if (saved == backingStoreIndex.end())
     {
-        if (line.empty())
-        {
-            continue;
-        }
-        istringstream record(line);
-        int storedID;
-        unsigned long long storedPage;
-        size_t storedSize;
-        if (!(record >> storedID >> storedPage >> storedSize))
-        {
-            return false;
-        }
-        if (storedID != processID || storedPage != pageNum)
-        {
-            continue;
-        }
-        if (storedSize != pageSize)
-        {
-            return false;
-        }
-        vector<uint8_t> restored(pageSize);
-
-        for (size_t i = 0; i < pageSize; i++)
-        {
-            unsigned int value;
-            if (!(record >> value) || value > 255)
-            {
-                return false;
-            }
-            restored[i] = static_cast<uint8_t>(value);
-
-        }
-        bytes = restored;
-
+        return true;
     }
-    return file.eof();
+    file.clear();
+    file.seekg(saved->second);
+    int storedID;
+    unsigned long long storedPage;
+    size_t storedSize;
+
+    if (!(file >> storedID >> storedPage >> storedSize) || storedID != processID || storedPage != pageNum || storedSize != pageSize)
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < pageSize; i++)
+    {
+        unsigned int value;
+        if (!(file >> value) || value > 255)
+        {
+            return false;
+        }
+
+        bytes[i] = static_cast<uint8_t>(value);
+    }
+
+    return true;
 }
 
 
-bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& processes, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder, unsigned long long& numPagedIn,
-    unsigned long long& numPagedOut)
+bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& processes, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder, unsigned long long& numPagedIn, unsigned long long& numPagedOut)
 {
     if (pageNum >= process.pageTable.size())
     {
@@ -934,18 +990,38 @@ bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& p
             break;
         }
     }
-
     if (selectedFrame == frames.size())
     {
-        selectedFrame = 0;
-        for (size_t i = 1; i < frames.size(); i++)
+        bool selectedNeeded = true;
+
+        for (size_t i = 0; i < frames.size(); i++)
         {
-            if (frames[i].loadOrder < frames[selectedFrame].loadOrder)
+            auto owner = find_if(processes.begin(), processes.end(),[&](const Process& p)
+                {
+                    return p.pID == frames[i].processID;
+                });
+
+            bool needed = owner != processes.end() && owner->assignedCore >= 0 && (owner->pState == "RUNNING" || owner->pState == "WAITING") && frames[i].pageNum < workingSetPageCount(*owner, config, frames.size());
+
+            bool protectedPage = frames.size() >= static_cast<size_t>(max(1, config.numCPU)) && needed && owner->pID != process.pID && owner->pState == "RUNNING" && isMemReady(*owner, config, frames.size());
+
+            if (protectedPage)
+            {
+                continue;
+            }
+                
+
+            if (selectedFrame == frames.size() || (selectedNeeded && !needed) || (selectedNeeded == needed && frames[i].loadOrder < frames[selectedFrame].loadOrder))
             {
                 selectedFrame = i;
+                selectedNeeded = needed;
             }
         }
+
+        if (selectedFrame == frames.size())
+            return false;
         memoryFrame& victimPage = frames[selectedFrame];
+
         Process* victimOwner = nullptr;
         for (Process& candidate : processes)
         {
@@ -973,6 +1049,10 @@ bool pageLoaded(Process& process, unsigned long long pageNum, vector<Process>& p
         }
         numPagedOut++;
         victimOwner->pageTable[static_cast<size_t>(victimPage.pageNum)] = pageEntry{};
+        if (victimOwner->pState == "RUNNING" && victimOwner->assignedCore >= 0 && victimPage.pageNum < workingSetPageCount(*victimOwner, config, frames.size()))
+        {
+            victimOwner->pState = "WAITING";
+        }
     }
     size_t start = selectedFrame * frameBytes;
     for (size_t i = 0; i < frameBytes; i++)
@@ -1558,20 +1638,9 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
 			}
         }
 	}
-    void showMainProcessSMI(
-        const vector<Process>& processes,
-        const vector<int>& coreSlot,
-        const vector<memoryFrame>& frames,
-        const Config& config)
+    void showMainProcessSMI( const vector<Process>& processes, const vector<int>& coreSlot, const vector<memoryFrame>& frames, const Config& config)
     {
-        int coresUsed = 0;
-        for (int pid : coreSlot)
-        {
-            if (pid != -1)
-            {
-                coresUsed++;
-            }
-        }
+        int coresUsed = runningCoreCount(processes, coreSlot);
         int totalCores = static_cast<int>(coreSlot.size());
         int cpuUtil = (totalCores > 0) ? static_cast<int>((static_cast<double>(coresUsed) / totalCores) * 100.0 + 0.5) : 0;
 
@@ -1603,7 +1672,7 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
         bool anyListed = false;
         for (const Process& p : processes)
         {
-            if (p.pState == "RUNNING" || p.pState == "READY" || p.pState == "SLEEPING")
+            if (p.pState == "RUNNING" || p.pState == "READY" || p.pState == "SLEEPING" || p.pState == "WAITING")
             {
                 unsigned long long procMem = framesPerPid[p.pID] * config.memoryPerFrame;
                 cout << p.pName << " " << procMem << "B\n";
@@ -1638,7 +1707,7 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
 			{
 				activeProcesses++;
 			}
-			else if (process.pState == "SLEEPING")
+            else if (process.pState == "SLEEPING" || process.pState == "WAITING")
 			{
 				inactiveProcesses++;
 			}
@@ -1684,7 +1753,98 @@ instructionResults arithmetic(Process& process, const instructions& instruction,
 // ====================================
 // Scheduler (Kyan)
 // ====================================
-void readyProcesses(vector<Process>& processes, queue<int>& readyQueue, vector<int>& coreSlot)
+    void prepareMemory(vector<Process>& processes, vector<int>& coreSlot, queue<int>& readyQueue, vector<memoryFrame>& frames, vector<uint8_t>& physicalMem, const Config& config, unsigned long long& nextLoadOrder, unsigned long long& numPagedIn, unsigned long long& numPagedOut)
+    {
+        
+        for (int round = 0; round < 32; round++)
+        {
+            bool attempted = false;
+
+            for (int pid : coreSlot)
+            {
+                auto process = find_if(processes.begin(), processes.end(), [pid](const Process& p) { return p.pID == pid; });
+
+                if (pid == -1 || process == processes.end())
+                {
+                    continue;
+
+                }
+
+                if (process->pState != "RUNNING" && process->pState != "WAITING")
+                {
+                    continue;
+                }
+
+                auto workingEnd = process->pageTable.begin() + workingSetPageCount(*process, config, frames.size());
+
+                auto missing = find_if(process->pageTable.begin(), workingEnd, [](const pageEntry& page) { return !page.present; });
+
+                if (missing == workingEnd)
+                {
+                    process->pState = "RUNNING";
+                    continue;
+                }
+
+                process->pState = "WAITING";
+
+                unsigned long long page = static_cast<unsigned long long> ( missing - process->pageTable.begin());
+
+                if (!pageLoaded(*process, page, processes, frames, physicalMem, config, nextLoadOrder, numPagedIn, numPagedOut))
+                {
+                    continue;
+                }
+                   
+
+                if (isMemReady(*process, config, frames.size()))
+                {
+                    process->pState = "RUNNING";
+
+                }
+
+                attempted = true;
+            }
+
+            if (!attempted)
+                break;
+        }
+
+        for (int pid : coreSlot)
+        {
+            auto process = find_if(processes.begin(), processes.end(), [pid](const Process& p) { return p.pID == pid; });
+
+            if (pid == -1 || process == processes.end())
+            {
+                continue;
+            }
+              
+
+            if (process->pState != "RUNNING" && process->pState != "WAITING")
+            {
+                continue;
+            }
+                
+
+            bool resident = isMemReady(*process, config, frames.size());
+            process->pState = resident ? "RUNNING" : "WAITING";
+        }
+
+        for (size_t c = 0; c < coreSlot.size(); c++)
+        {
+            int pid = coreSlot[c];
+
+            auto process = find_if(processes.begin(), processes.end(), [pid](const Process& p) { return p.pID == pid; });
+
+            if (pid == -1 || process == processes.end() || process->pState != "WAITING")
+            {
+                continue;
+            }
+            process->assignedCore = -1;
+            coreSlot[c] = -1;
+            readyQueue.push(pid);
+        }
+    }
+
+void readyProcesses(vector<Process>& processes, queue<int>& readyQueue, vector<int>& coreSlot, const Config& config)
 {
     for (int c = 0; c < static_cast<int>(coreSlot.size()); c++)
     {
@@ -1697,13 +1857,12 @@ void readyProcesses(vector<Process>& processes, queue<int>& readyQueue, vector<i
             {
                 if (process.pID == pid)
                 {
-                    if (process.pState != "READY")
+                    if (process.pState != "READY" && process.pState != "WAITING")
                     {
                         break;
                     }
-
                     process.assignedCore = c;
-                    process.pState = "RUNNING";
+                    process.pState = "WAITING";
                     process.quantumSlice = 0;
                     if (process.startTime.empty())
                     {
@@ -1877,14 +2036,7 @@ void cpuSetup(int cID, vector<Process>& processes, vector<int>& coreSlot, vector
 // Utilization report (Jek)
 void utilReport(ostream& output, const vector<Process>& processes, const vector<int>& coreSlot)
 {
-    int coresUtilized = 0;
-    for (int pid : coreSlot)
-    {
-        if (pid != -1)
-        {
-            coresUtilized++;
-        }
-    }
+    int coresUtilized = runningCoreCount(processes, coreSlot);
     int totalCores = static_cast<int>(coreSlot.size());
     int coresReady = totalCores - coresUtilized;
 
@@ -1929,7 +2081,25 @@ void screenLS(const vector<Process>& processes, const vector<int>& coreSlot)
 // ====================================
 // CLI and Integration (Kyan)
 // ====================================
-int main() {
+int main(int argc, char* argv[]) {
+    try
+    {
+        filesystem::path executableDir = filesystem::absolute(argv[0]).parent_path();
+
+        for (const auto& directory : {executableDir, executableDir / "../../MO1Project", filesystem::current_path()})
+        {
+            if (filesystem::exists(directory / "config.txt"))
+            {
+                filesystem::current_path( filesystem::weakly_canonical(directory));
+                break;
+            }
+        }
+    }
+    catch (const exception& error)
+    {
+        cerr << "Error: Could not locate the project folder: " << error.what() << "\n";
+        return 1;
+    }
     std::string command;
     bool initialized = false;
     Config config;
@@ -1964,7 +2134,11 @@ int main() {
         {
             break;
         }
-
+        if (command == "screen-ls")
+        {
+            command = "screen -ls";
+        }
+            
         if (command == "exit")
         {
             cout << "Exiting emulator...\n";
@@ -1996,6 +2170,15 @@ int main() {
             {
                 while (configFile >> parameter >> value)
                 {
+                    if (parameter == "delay-per-exec")
+                    {
+                        parameter = "delays-per-exec";
+                    }
+
+                    if (parameter == "scheduler" && value.size() >= 2 && value.front() == '"' && value.back() == '"')
+                    {
+                        value = value.substr(1, value.size() - 2);
+                    }
                     const set<string> availableParameters = { "num-cpu", "scheduler", "quantum-cycles", "batch-process-freq", "min-ins", "max-ins", "delays-per-exec", "max-overall-mem", "mem-per-frame", "min-mem-per-proc", "max-mem-per-proc" };
                     if (availableParameters.count(parameter) == 0)
                     {
@@ -2134,11 +2317,16 @@ int main() {
                 continue;
             }
 
-			if (!validMemory(config.overallMemory) || !validMemory(config.memoryPerFrame) || !validMemory(config.minMemory) || !validMemory(config.maxMemory))
-			{
-				cout << "Error: Memory values must be powers of 2 between 64 and 65536 bytes\n";
-				continue;
-			}
+            auto validConfigMemory = [](unsigned long long bytes)
+                {
+                    return bytes >= 2 && bytes <= 65536 && (bytes & (bytes - 1)) == 0;
+                };
+
+            if (!validMemory(config.overallMemory) || !validConfigMemory(config.memoryPerFrame) || !validConfigMemory(config.minMemory) || !validConfigMemory(config.maxMemory))
+            {
+                cout << "Error: Configured memory sizes must be powers of 2 from 2 to 65536 bytes; main memory must be at least 64 bytes\n";
+                continue;
+            }
 			if (config.memoryPerFrame > config.overallMemory)
 			{
 				cout << "Error: mem-per-frame cannot be greater than max-overall-mem\n";
@@ -2158,20 +2346,15 @@ int main() {
             cout << "Stored Quantum: " << config.quantumCycle << "\n";
             coreSlot.assign(config.numCPU, -1);
             cout << "\nCPU cores have been initialized: " << coreSlot.size() << "\n";
+            if (!clearBS())
             {
-				ofstream backingFile("csopesy-backing-store.txt", ios::trunc);
-				if (!backingFile)
-				{
-					cout << "Error: Could not create backing store file!";
-					continue;
-				}
-                backingFile.close();
-                if (backingFile.fail())
-                {
-                    cout << "Error: Could not close backing store!";
-                    continue;
-                }
+                cout << "Error: Could not create backing store file!\n";
+                continue;
             }
+
+            cout << "Backing store: "
+                << filesystem::absolute("csopesy-backing-store.txt").string()
+                << "\n";
             nextOrder = 0;
             physicalMem.assign(static_cast<size_t>(config.overallMemory), 0);
             frames.assign(static_cast<size_t>(config.overallMemory / config.memoryPerFrame), memoryFrame{});
@@ -2184,12 +2367,16 @@ int main() {
                         {
                             lock_guard<mutex> lock(processMutex);
                             wakeSleepingProcesses(processes, readyQueue);
-                            readyProcesses(processes, readyQueue, coreSlot);
+                            readyProcesses(processes, readyQueue, coreSlot, config);
+                            prepareMemory(processes, coreSlot, readyQueue, frames, physicalMem, config, nextOrder, numPagedIn, numPagedOut);
                             for (int c = 0; c < static_cast<int>(coreSlot.size()); c++)
                             {
                                 totalCpuTicks++;
                                 int pid = coreSlot[c];
-                                if (pid == -1)
+                                auto scheduled = find_if(processes.begin(), processes.end(),
+                                    [pid](const Process& p) { return p.pID == pid; });
+
+                                if (pid == -1 || scheduled == processes.end() || scheduled->pState != "RUNNING")
                                 {
                                     idleCpuTicks++;
                                     continue;
@@ -2241,7 +2428,8 @@ int main() {
                                     batchCycleCounter = 0;
                                 }
                             }
-                            readyProcesses(processes, readyQueue, coreSlot);
+                            readyProcesses(processes, readyQueue, coreSlot, config);
+                            prepareMemory(processes, coreSlot, readyQueue,frames, physicalMem, config, nextOrder, numPagedIn, numPagedOut);
                         } 
                         this_thread::sleep_for(chrono::milliseconds(200));
                     }
@@ -2425,7 +2613,7 @@ int main() {
 
             if (!(args >> name) || (args >> extra))
             {
-                cout << "Usage: screen -r <process_name>\n";
+                cout << "Usage: screen -r <process_name>";
                 continue;
             }
 
@@ -2435,16 +2623,16 @@ int main() {
 				auto found = find_if(processes.begin(), processes.end(), [&name](const Process& p) { return p.pName == name; });
 				if (found == processes.end())
 				{
-					cout << "Process " << name << " not found.\n";
+					cout << "Process " << name << " not found.";
 					continue;
 				}
                 else if (found->memoryViolated)
                 {
-					cout << memoryViolatedMsg(*found) << "\n";
+					cout << memoryViolatedMsg(*found) << "";
                 }
                 else if (found->pState == "FINISHED" || found->pState == "TERMINATED")
                 {
-                    cout << "Process " << name << " not found.\n";
+                    cout << "Process " << name << " not found.";
                 }
                 else
                 {
@@ -2468,13 +2656,13 @@ int main() {
             ofstream reportFile("csopesy-log.txt", ios::trunc);
             if (!reportFile)
             {
-                cout << "Error: Could not create csopesy-log.txt\n";
+                cout << "Error: Could not create csopesy-log.txt";
             }
             else
             {
                 utilReport(reportFile, processes, coreSlot);
                 reportFile.close();
-                cout << "Report generated at csopesy-log.txt!\n";
+                cout << "Report generated at csopesy-log.txt!";
             }
         }
         else if (command == "process-smi")
@@ -2492,13 +2680,13 @@ int main() {
             lock_guard<mutex> lock(processMutex);
             if (generatingProcesses)
             {
-                cout << "Scheduler batch process generation is already running.\n";
+                cout << "Scheduler batch process generation is already running";
             }
             else
             {
                 batchCycleCounter = 0;
                 generatingProcesses = true;
-                cout << "Scheduler started generating processes.\n";
+                cout << "Scheduler started generating processes\n";
             }
         }
         else if (command == "scheduler-stop")
@@ -2506,12 +2694,12 @@ int main() {
             lock_guard<mutex> lock(processMutex);
             if (!generatingProcesses)
             {
-                cout << "Scheduler batch process generation is not running.\n";
+                cout << "Scheduler batch process generation is not running";
             }
             else
             {
                 generatingProcesses = false;
-                cout << "Scheduler stopped generating processes.\n";
+                cout << "Scheduler stopped generating processes\n";
             }
         }
         else
