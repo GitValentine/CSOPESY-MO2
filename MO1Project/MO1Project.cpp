@@ -47,7 +47,7 @@ struct Config
 
 
 };
-
+// (MJ)
 unsigned long long parseConfigNum(const string& value)
 {
     if (value.empty())
@@ -739,7 +739,7 @@ bool parseStatementList(const string& text, int forDepth, vector<instructions>& 
     }
     return true;
 }
-
+// (Mj)
 bool parseCustomInstructionsBlock(const string& rawBlock, vector<instructions>& outProgram)
 {
     outProgram.clear();
