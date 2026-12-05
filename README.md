@@ -1,5 +1,12 @@
 # CSOPESY MO2
 
+Group 7
+
+- Tiongco, Kyan Thomas
+- Roa, Luis Antonio
+- Sarroza, Mikael Jenson
+- Degullado, Joseph Edward Kelvin
+
 Our OS emulator for CSOPESY MO2. It builds on MO1 by adding memory management, demand paging, and a backing store. It supports FCFS and Round Robin scheduling.
 
 ## How to run
